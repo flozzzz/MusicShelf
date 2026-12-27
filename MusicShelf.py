@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import csv
+import http.client
 import json
 import math
 import os
 import random
 import re
 import stat
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -17,6 +19,8 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from email.utils import parsedate_to_datetime
+from itertools import product
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -26,6 +30,7 @@ ROOT = Path(__file__).resolve().parent
 AV_VERSION = "18.1.1" if sys.version_info[:2] == (3, 11) else "19.1.0"
 DEPS = (f"av=={AV_VERSION}", "numpy==2.3.5")
 APP = "MusicShelf"
+VERSION = "1.2"
 FORMATS = set(".flac .wav .wave .w64 .aiff .aif .aifc .ape .wv .tta .m4a .mp4 .alac "
               ".mp3 .aac .opus .ogg .oga .wma .mp2 .mpc .mka .tak .dsf .dff .ac3 .ofr".split())
 SIDECARS = (".lrc", ".txt")
@@ -487,42 +492,122 @@ def organize(root, paths, rename_only=False):
 
 
 # LRCLIB lyric lookups.
+REQUEST_TIMEOUTS = (25, 40)
+MAX_RETRY_WAIT = 90
+LRCLIB_MIN_INTERVAL = 1.5
+_lrclib_retry_after = 0.0
+
+
+class LrcRequestError(OSError):
+    def __init__(self, endpoint, reason, retryable=True, pause=False):
+        super().__init__(f"/{endpoint}: {reason}")
+        self.retryable = retryable
+        self.pause = pause
+
+
+def retry_after_seconds(value):
+    """Handle both forms of the HTTP Retry-After header."""
+    value = (value or "").strip()
+    if value.isdigit():
+        try:
+            return float(int(value))
+        except (OverflowError, ValueError):
+            return math.inf
+    if value:
+        try:
+            return max(0., parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    return None
+
+
 class LrcClient:
     def __init__(self):
         self.next_at = 0.0
-        self.user_agent = "MusicShelf/1.1 (personal music organizer)"
+        self.responses = 0
+        self.pause_reason = ""
+        self.lookup_warning = None
+        self.user_agent = f"MusicShelf/{VERSION} (personal music organizer)"
         contact = os.environ.get("MUSICSHELF_CONTACT", "").strip()
         if contact and contact.isascii() and contact.isprintable():
             self.user_agent += f" ({contact})"
 
     def request(self, endpoint, **params):
+        global _lrclib_retry_after
+        if self.pause_reason:
+            raise LrcRequestError(endpoint, self.pause_reason, pause=True)
         req = Request("https://lrclib.net/api/" + endpoint + "?" + urlencode(params),
                       headers={"Accept": "application/json", "User-Agent": self.user_agent})
-        for attempt in range(3):
-            time.sleep(max(0, self.next_at - time.monotonic()))
-            delay = 0.85
+        for attempt, timeout in enumerate(REQUEST_TIMEOUTS, 1):
+            wait = max(self.next_at, _lrclib_retry_after) - time.monotonic()
+            if wait > MAX_RETRY_WAIT:
+                remaining = f"{math.ceil(wait)} seconds" if math.isfinite(wait) else "the server's retry window"
+                self.pause_reason = f"Server requested a long cooldown. Wait {remaining}."
+                raise LrcRequestError(endpoint, self.pause_reason, pause=True)
+            if wait > 0:
+                time.sleep(wait)
             try:
-                with urlopen(req, timeout=14) as response:
+                with urlopen(req, timeout=timeout) as response:
                     if response.headers.get_content_type() != "application/json":
-                        raise ValueError("Expected a JSON response from LRCLIB")
-                    return json.loads(response.read(4 * 1024 * 1024))
+                        raise ValueError("expected JSON from LRCLIB")
+                    body = response.read(8 * 1024 * 1024 + 1)
+                    if len(body) > 8 * 1024 * 1024:
+                        raise ValueError("response exceeded 8 MiB")
+                    result = json.loads(body)
+                    if not isinstance(result, list if endpoint == "search" else dict):
+                        raise ValueError("unexpected response format")
+                self.responses += 1
+                return result
             except HTTPError as exc:
+                code = exc.code
+                header_wait = retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None)
                 exc.close()
-                if exc.code == 404:
+                if code == 404:
+                    self.responses += 1
                     return None
-                if exc.code not in (429, 500, 502, 503, 504):
-                    raise
-                wait = exc.headers.get("Retry-After", "")
-                delay = (int(wait) if wait.isdigit() else 3 * (attempt + 1)) * random.uniform(1.05, 1.2)
-                if attempt == 2:
-                    raise
-                print(f"LRCLIB is busy. Retrying in {math.ceil(delay)} seconds...")
-            except (URLError, TimeoutError, ConnectionError):
-                delay = 2.0
-                if attempt:
-                    raise
+                retryable = code in (408, 425, 429) or 500 <= code <= 599
+                reason = f"HTTP {code} {exc.reason}"
+                delay = 3.0 * attempt
+                if header_wait is not None and retryable:
+                    delay = max(delay, header_wait) + random.uniform(0.1, 0.8)
+                    _lrclib_retry_after = max(_lrclib_retry_after, time.monotonic() + delay)
+                elif code == 429:
+                    delay = 15.0 * attempt + random.uniform(0.1, 0.8)
+                    _lrclib_retry_after = max(_lrclib_retry_after, time.monotonic() + delay)
+                pause = code in (401, 403) or (retryable and delay > MAX_RETRY_WAIT)
+                if code == 429 and attempt == len(REQUEST_TIMEOUTS):
+                    pause = True
+                if pause:
+                    self.pause_reason = reason
+                    if code == 429 or header_wait is not None:
+                        remaining = f"{math.ceil(delay)} seconds" if math.isfinite(delay) else "the server's retry window"
+                        self.pause_reason += f"; retry after {remaining}"
+                    raise LrcRequestError(endpoint, self.pause_reason, retryable=retryable, pause=True) from exc
+                if not retryable:
+                    raise LrcRequestError(endpoint, reason, retryable=False) from exc
+                problem = LrcRequestError(endpoint, reason)
+            except (URLError, TimeoutError, ConnectionError, OSError,
+                    http.client.HTTPException, ValueError) as exc:
+                # URLError may wrap socket, DNS or TLS failures.
+                cause = exc.reason if isinstance(exc, URLError) else exc
+                if isinstance(cause, ssl.SSLCertVerificationError):
+                    self.pause_reason = f"TLS certificate verification failed: {cause}"
+                    raise LrcRequestError(endpoint, self.pause_reason,
+                                          retryable=False, pause=True) from exc
+                reason = (f"Timed out after {timeout}s ({cause})"
+                          if isinstance(cause, TimeoutError) else f"{type(cause).__name__}: {cause}")
+                delay = 2.0 * attempt + random.uniform(0.1, 0.8)
+                problem = LrcRequestError(endpoint, reason)
             finally:
-                self.next_at = time.monotonic() + delay
+                self.next_at = time.monotonic() + LRCLIB_MIN_INTERVAL
+
+            if attempt == len(REQUEST_TIMEOUTS):
+                raise problem
+            wait_for = max(delay, LRCLIB_MIN_INTERVAL)
+            self.next_at = max(self.next_at, time.monotonic() + wait_for)
+            print(f"\n    {problem}. Retrying in {math.ceil(wait_for)}s "
+                  f"(attempt {attempt + 1}/{len(REQUEST_TIMEOUTS)}, timeout "
+                  f"{REQUEST_TIMEOUTS[attempt]}s)...", flush=True)
 
 
 TIMESTAMP = re.compile(r"(?m)^[ \t]*\[(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?\][ \t]*(.*)$")
@@ -564,14 +649,17 @@ def lookup(client, t, artist, title):
     if short != (artist, title):
         queries.append(("search", dict(artist_name=short[0], track_name=short[1])))
     best_plain = (-1, -999)
+    problems = []
     for endpoint, params in queries:
         try:
             result = client.request(endpoint, **params)
-        except (OSError, ValueError) as exc:
-            if not plain:
-                raise
-            print("Additional search failed:", exc)
-            break
+        except LrcRequestError as exc:
+            problems.append(exc)
+            print(f"\n    Lookup failed: {exc}", flush=True)
+            if exc.pause:
+                break
+            # A failed exact lookup must not block the independent keyword search.
+            continue
         records = result if isinstance(result, list) else [result]
         synced = []
         for rec in records:
@@ -603,8 +691,16 @@ def lookup(client, t, artist, title):
         if synced:
             return ".lrc", max(synced, key=lambda pair: pair[0])[1]
     if plain:
+        if problems:
+            client.lookup_warning = problems[-1]
         return ".txt", plain
-    return "", "Instrumental" if instrumental else "No matching version"
+    if instrumental:
+        return "", "Instrumental"
+    if problems:
+        # A partial search cannot establish that a matching record is absent.
+        raise next((p for p in reversed(problems) if p.pause),
+                   next((p for p in reversed(problems) if p.retryable), problems[-1]))
+    return "", "No matching version"
 
 
 def save_text(dest, text):
@@ -620,10 +716,33 @@ def save_text(dest, text):
             temp.unlink(missing_ok=True)
 
 
+def existing_lyric(path, extension):
+    """Find a sidecar with the given extension, including uppercase variants."""
+    suffixes = (extension,)
+    if os.name != "nt":
+        suffixes = tuple("." + "".join(chars)
+                         for chars in product(*[(c, c.upper()) for c in extension[1:]]))
+    for suffix in suffixes:
+        dest = path.with_suffix(suffix)
+        if linked(dest) or dest.exists():
+            return dest
+    return None
+
+
+def lyric_present(path, extension):
+    try:
+        file = existing_lyric(path, extension)
+        return file is not None and not linked(file) and file.is_file() and file.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def fetch_one(client, p):
-    dest = p.with_suffix(".lrc")
-    if dest.exists() or linked(dest):
+    client.lookup_warning = None
+    if lyric_present(p, ".lrc"):
         return "Already have LRC"
+    if existing_lyric(p, ".lrc") is not None:
+        return "Existing LRC is empty or unavailable"
     t = read_track(p)
     artist, title = song_info(t, p)
     if not norm(artist) or not norm(title) or t.seconds <= 0:
@@ -631,41 +750,126 @@ def fetch_one(client, p):
     ext, text = lookup(client, t, artist, title)
     if not ext:
         return text
-    dest = p.with_suffix(ext)
-    if dest.exists() or linked(dest):
+    if lyric_present(p, ext):
         return "Already have " + ext[1:].upper()
-    save_text(dest, text)
+    if existing_lyric(p, ext) is not None:
+        return "Existing " + ext[1:].upper() + " is empty or unavailable"
+    save_text(p.with_suffix(ext), text)
     return "Saved " + ext[1:].upper()
+
+
+@dataclass
+class LyricOutcome:
+    status: str
+    detail: str = ""
+    retryable: bool = False
+
+
+def print_lyrics_summary(root, paths, outcomes):
+    """Inventory every track, including those not reached before an outage or Ctrl+C."""
+    groups = {"LRC": [], "TXT": [], "Instrumental": [], "Missing": []}
+    for p in paths:
+        result = outcomes.get(p, LyricOutcome("Not checked (interrupted)"))
+        if lyric_present(p, ".lrc"):
+            group = "LRC"
+        elif lyric_present(p, ".txt"):
+            group = "TXT"
+        elif result.status == "Instrumental":
+            group = "Instrumental"
+        else:
+            group = "Missing"
+        groups[group].append((p, result))
+
+    print("\n" + "=" * 66 + "\nLYRICS SUMMARY")
+    for label, group in (("Synced LRC", "LRC"), ("Plain TXT only", "TXT"),
+                         ("Instrumental", "Instrumental"), ("No lyrics file", "Missing")):
+        print(f"  {label:<18} {len(groups[group]):>5}")
+    print(f"  {'Total tracks':<18} {len(paths):>5}")
+
+    for heading, name in (
+        ("MISSING LYRICS (no LRC or TXT)", "Missing"),
+        ("PLAIN TEXT ONLY (no synced LRC)", "TXT"),
+        ("INSTRUMENTAL TRACKS (no lyrics expected)", "Instrumental"),
+    ):
+        items = groups[name]
+        print(f"\n{heading}: {len(items)}")
+        if not items:
+            print("  None")
+        for p, result in items:
+            reason = result.status + (f": {result.detail}" if result.detail else "")
+            print(f"  {p.relative_to(root)} | {reason}")
+    print("=" * 66)
+    return groups
 
 
 def lyrics(root, paths):
     print("MusicShelf sends artist, title, album and duration to LRCLIB. Audio stays on your device.")
     print("Looking for synced LRC first, then plain TXT. Press Ctrl+C to return to the menu.")
     client = LrcClient()
-    counts = Counter()
+    outcomes = {}
     repeats = Counter(stem_key(p) for p in paths)
     failures = 0
-    for i, p in enumerate(paths, 1):
-        print(f"[{i}/{len(paths)}] {p.relative_to(root)}", end=" | ", flush=True)
-        try:
-            if repeats[stem_key(p)] > 1:
-                status = "Skipped tracks with the same base name"
-            else:
+    pause_reason = ""
+    saved = Counter()
+
+    def process(p, progress):
+        nonlocal failures, pause_reason
+        print(f"{progress} {p.relative_to(root)} | ", end="", flush=True)
+        before = client.responses
+        client.lookup_warning = None
+        if lyric_present(p, ".lrc"):
+            result = LyricOutcome("Already have LRC")
+        elif repeats[stem_key(p)] > 1:
+            result = LyricOutcome("Skipped tracks with the same base name")
+        elif pause_reason:
+            result = LyricOutcome("Not queried (network paused)", pause_reason)
+        else:
+            try:
                 status = fetch_one(client, p)
+                warning = client.lookup_warning
+                result = LyricOutcome(status, f"Synced lookup incomplete: {warning}" if warning else "",
+                                      bool(warning and warning.retryable))
+            except LrcRequestError as exc:
+                status = "Network/API error" if exc.retryable or exc.pause else "API error"
+                result = LyricOutcome(status, str(exc), exc.retryable)
+            except Exception as exc:
+                result = LyricOutcome("Error", str(exc))
+
+            # Cached lyrics must not reset the counter for actual failed network lookups.
+            if result.status == "Network/API error":
+                failures += 1
+            elif client.responses > before:
                 failures = 0
-        except (URLError, TimeoutError, ConnectionError) as exc:
-            print(exc, end=" | ")
-            failures += 1
-            status = "Network error"
-        except Exception as exc:
-            print(exc, end=" | ")
-            status = "Error"
-        counts[status] += 1
-        print(status)
-        if failures >= 3:
-            print("Stopped after three consecutive network errors. Try again later.")
-            break
-    print("  •  ".join(f"{k}: {v}" for k, v in counts.items()))
+            if client.pause_reason:
+                pause_reason = client.pause_reason
+            elif failures >= 3:
+                pause_reason = "Three consecutive failed LRCLIB lookups; run option 3 later."
+            if pause_reason:
+                print(f"\n    Network requests paused: {pause_reason}", flush=True)
+
+        outcomes[p] = result
+        if result.status in ("Saved LRC", "Saved TXT"):
+            saved[result.status] += 1
+        print(result.status + (f" | {result.detail}" if result.detail else ""), flush=True)
+
+    try:
+        for i, p in enumerate(paths, 1):
+            process(p, f"[{i}/{len(paths)}]")
+        retry = [p for p in paths if outcomes[p].retryable and not lyric_present(p, ".lrc")]
+        if retry and not pause_reason:
+            # Retry only transient failures once, after other tracks have been handled.
+            print(f"\nRetrying {len(retry)} track(s) with temporary download problems...")
+            for i, p in enumerate(retry, 1):
+                if pause_reason:
+                    break
+                process(p, f"[Retry {i}/{len(retry)}]")
+    except KeyboardInterrupt:
+        print("\nDownload interrupted. Existing files have been preserved.")
+    finally:
+        print(f"\nNew files saved: {saved['Saved LRC']} LRC, {saved['Saved TXT']} TXT")
+        print_lyrics_summary(root, paths, outcomes)
+    if pause_reason:
+        print("Run option 3 again when LRCLIB is reachable. Existing LRC files will be skipped.")
 
 
 def settings_file():
@@ -808,7 +1012,7 @@ def main():
                 root = choose_folder()
                 if root is None:
                     return
-            print(f"\n  MusicShelf 1.1  |  {root}\n"
+            print(f"\n  MusicShelf {VERSION}  |  {root}\n"
                   "\n  1   Check audio quality and save a CSV report"
                   "\n  2   Organize by artist and album, then rename"
                   "\n  3   Download lyrics from LRCLIB (LRC / TXT)"

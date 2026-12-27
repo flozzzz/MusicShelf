@@ -1,4 +1,4 @@
-# MusicShelf 1.1
+# MusicShelf 1.2
 
 MusicShelf checks audio quality, organizes albums, renames tracks and downloads lyrics for local music players. It runs in a terminal on Windows, Linux, NixOS and macOS.
 
@@ -69,13 +69,34 @@ Example Artist/
 
 MusicShelf uses the [LRCLIB API](https://lrclib.net/docs) directly. No personal API key is needed. The app sends artist, track title, album and duration when available. Audio files stay on your device. The app can infer missing artist and title information from a filename like `Artist - Title.flac`.
 
-When the album and duration are available, MusicShelf tries `/api/get` first. If no suitable synced version is found, it also tries `/api/search`. Candidates must match the normalized artist and title and be within two seconds of the local duration. A matching album helps distinguish editions. Some versions may still differ in timing.
+When the album and duration are available, MusicShelf tries `/api/get` first. If the exact request fails or does not find a suitable synced version, it also tries `/api/search`, unless the service has requested a pause. Candidates must match the normalized artist and title and be within two seconds of the local duration. A matching album helps distinguish editions. Some versions may still differ in timing.
 
 1. A matching line-synced text is saved as a UTF-8 `.lrc` file beside the audio.
 2. If only plain lyrics are available, MusicShelf saves a UTF-8 `.txt` file. Player support for plain text varies.
-3. Existing LRC files are skipped. An existing TXT file is preserved while MusicShelf looks for a synced version. Instrumental tracks and unmatched recordings get no new file.
+3. Existing non-empty LRC files are skipped, including uppercase extensions. An existing TXT file is preserved while MusicShelf looks for a synced version. Instrumental tracks and unmatched recordings get no new file. Empty or unavailable lyric files are reported and never overwritten.
 
-Requests run sequentially with pauses. MusicShelf respects server retry delays and stops a batch after three consecutive network errors. Run option 3 again to retry. You can set `MUSICSHELF_CONTACT` to include a public project URL or contact email in the HTTP User-Agent.
+Requests run sequentially, with at least 1.5 seconds between responses and the next request. The initial network timeout is 25 seconds. Temporary connection failures, read timeouts and server errors receive one retry with a 40-second timeout and a short delay. If a request still fails, MusicShelf can try the other search endpoint. Temporary track failures receive one additional pass after the main scan, if the connection is still available.
+
+MusicShelf honors HTTP Retry-After values, including dates, and pauses network requests after repeated rate limiting, access errors, long server-requested cooldowns or three consecutive failed track lookups. It continues to inventory the remaining files. Run option 3 again after the connection recovers. You can set `MUSICSHELF_CONTACT` to include a public project URL or contact email in the HTTP User-Agent.
+
+#### Terminal download report
+
+Every run ends with a complete summary, including after Ctrl+C or a network pause.
+
+- **Synced LRC** — a non-empty local LRC file is present.
+- **Plain TXT only** — a local TXT file is present but there is no non-empty LRC. Each track is listed separately.
+- **MISSING LYRICS** — every track with neither text format, excluding tracks identified as instrumental. The report includes the full relative path and the reason, such as a network timeout, no matching record, missing metadata, an empty existing file, or a request that could not be attempted.
+- **Instrumental tracks** — tracks that LRCLIB identifies as instrumental. Listed separately.
+
+The counters reflect local sidecar availability and known instrumental matches. Existing files are not checked for lyrical accuracy. For example:
+
+```text
+MISSING LYRICS (no LRC or TXT): 2
+  Example Artist/Album/01 - First Song.flac | No matching version
+  Example Artist/Album/02 - Second Song.flac | Network/API error: /search: Timed out after 40s
+PLAIN TEXT ONLY (no synced LRC): 1
+  Example Artist/Album/03 - Third Song.flac | Saved TXT
+```
 
 ### Audio quality
 
@@ -111,5 +132,6 @@ Python environments live under `%LOCALAPPDATA%\MusicShelf` on Windows, `~/.cache
 - **No tracks found** — Check the menu path and the scope. Choose 5 to change the library or include subfolders when organizing.
 - **Folder dialog unavailable** — Paste the path at the prompt. The optional dialog uses KDialog or Zenity on Linux when available, with Tk as a fallback.
 - **Permission denied** — Close players or tag editors that lock the track and check write access to the library.
+- **Network/API error** — Read the endpoint and error reason in the final list. Check internet access to LRCLIB and rerun option 3 when the service is reachable. Existing LRC files are skipped, so you can safely repeat the download operation.
 - **Old NixOS error mentioning Disposition and int** — Replace the old Python script and launchers with this version. Version 1.1 handles PyAV 17 cover-art flags and continues to skip actual videos.
 - **Setup fails** — Check access to PyPI or nixpkgs. If you replaced your Python installation, close MusicShelf and rename its cached environment directory to let the launcher rebuild it.
